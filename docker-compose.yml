@@ -3,6 +3,7 @@ services:
     build: ./standin
     environment:
       INITIAL_REPLICAS: "5"        # Deployment 初始期望副本数
+      INITIAL_IMAGE: demo-app:v1   # Deployment 初始镜像
       DROP_SLEEP_SECONDS: "30"     # 丢应答时响应被拖延的秒数（远超控制器超时）
       STANDIN_DB: /data/standin.json
     volumes:
@@ -20,6 +21,7 @@ services:
       SCALEDOWN_LIMIT: "2"           # N：任意 60 秒最多缩减的副本数，可配置
       SCALEDOWN_WINDOW_SECONDS: "60" # 限流窗口
       STANDIN_TIMEOUT_SECONDS: "2"   # 客户端超时：超过即认为应答丢失
+      RECONCILE_INTERVAL_SECONDS: "0.5"  # 发布调和循环间隔
       CONTROLLER_DB: /data/controller.db
       ENABLE_TEST_RESET: "0"
     volumes:

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Deployment 缩容限流控制器</title>
+<title>Deployment 运维台：缩容限流 + 滚动换镜像</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root { color-scheme: dark; }
@@ -32,8 +32,12 @@
   button { background: #2b3a5f; border: 1px solid #3d5080; color: #dbe4f0; border-radius: 6px;
            padding: 8px 14px; font-size: 14px; cursor: pointer; }
   button:hover { background: #35487a; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
   button.primary { background: #2f6fed; border-color: #2f6fed; color: #fff; }
   button.primary:hover { background: #4a83f1; }
+  button.mini { padding: 3px 10px; font-size: 12px; }
+  button.ok { background: #1d4d33; border-color: #2c6e4a; }
+  button.bad { background: #4d2420; border-color: #6e3a2c; }
   pre { background: #0b101c; border: 1px solid #26304a; border-radius: 8px; padding: 12px;
         font-size: 12.5px; overflow: auto; max-height: 260px; margin: 6px 0 0; white-space: pre-wrap; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
@@ -43,18 +47,25 @@
   .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px;
            background: #23304e; color: #9db4dd; }
   .badge.warn { background: #4d3a17; color: #e8b95d; }
+  .badge.new { background: #173a28; color: #6fd39a; }
+  .badge.old { background: #3a2a17; color: #e0a23c; }
+  .badge.ready { background: #173a28; color: #6fd39a; }
+  .badge.starting { background: #12344d; color: #5db8e8; }
+  .badge.failed { background: #4d1f1f; color: #e87d5d; }
+  .mono { font-family: ui-monospace, monospace; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Deployment 缩容限流控制器</h1>
+  <h1>Deployment 运维台：缩容限流 + 滚动换镜像</h1>
   <span class="meta" id="meta">加载中…</span>
 </header>
 <main>
   <div class="cards">
     <section class="card">
-      <h2>集群实际保存的期望副本数</h2>
+      <h2>集群实际保存的期望副本数 / 当前镜像</h2>
       <div class="big" id="desired">–</div>
+      <div class="sub">当前镜像：<span class="mono" id="cur-image">?</span></div>
       <div class="sub" id="standin-state"></div>
     </section>
     <section class="card">
@@ -64,6 +75,26 @@
       <ul id="reductions"></ul>
     </section>
   </div>
+
+  <section class="card">
+    <h2>滚动换镜像（一次只跑一轮）</h2>
+    <div class="row">
+      <label>新镜像 <input id="newimage" type="text" size="30" value="demo-app:v2"></label>
+      <button class="primary" id="btn-rollout" onclick="startRollout()">开始发布</button>
+      <span class="badge" id="rollout-state">无发布</span>
+    </div>
+    <p class="hint" id="rollout-hint">发布后：每次先启动一个新版 Pod（总数不超过 期望+1），等它就绪后才换掉一个旧版 Pod；全部换成就绪的新版后切换当前镜像。</p>
+    <pre id="rollout-result">（发布 / 探针上报结果在此显示）</pre>
+  </section>
+
+  <section class="card">
+    <h2>Pod 列表 <span class="dim" id="pod-cap" style="font-size:13px"></span></h2>
+    <table>
+      <thead><tr><th>Pod</th><th>镜像</th><th>版本</th><th>状态</th><th>探针上报</th></tr></thead>
+      <tbody id="pods"></tbody>
+    </table>
+    <p class="hint">值班员给“启动中”的新版 Pod 上报探针结果；探针失败会保留待替换的旧 Pod，可再补报。已移除的 Pod 迟报就绪不会推进发布（返回 404）。</p>
+  </section>
 
   <section class="card">
     <h2>提交 HPA 建议（目标副本数 + 请求号）</h2>
@@ -78,7 +109,7 @@
       <button onclick="quick(-1)">缩容 −1</button>
       <button onclick="retrySame()">同号重试</button>
     </div>
-    <p class="hint">同号重试：用同一个请求号再次提交，只会拿到首次的结果，不会重复扣额度。缩容被额度拦住时只会缩到允许的位置。</p>
+    <p class="hint">等探针期间 HPA 建议仍按原规则处理（缩容受额度限制）；发布按替身实际保存的期望数推进。同号重试只返回首次结果。</p>
     <pre id="result">（提交后在此显示结果）</pre>
   </section>
 
@@ -106,6 +137,7 @@
 </main>
 <script>
 let lastReq = null;
+let lastStatus = null;
 
 function uuid() {
   return (crypto.randomUUID) ? crypto.randomUUID()
@@ -113,13 +145,87 @@ function uuid() {
 }
 function newReqId() { document.getElementById('reqid').value = uuid(); }
 
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function renderRollout(s) {
+  const badge = document.getElementById('rollout-state');
+  const btn = document.getElementById('btn-rollout');
+  const r = s.rollout;
+  if (r && r.status === 'active') {
+    badge.textContent = '发布中 → ' + r.image;
+    badge.className = 'badge warn';
+    btn.disabled = true;
+  } else if (r) {
+    badge.textContent = '已完成: ' + r.image + '（' + r.note + '）';
+    badge.className = 'badge new';
+    btn.disabled = false;
+  } else {
+    badge.textContent = '无发布';
+    badge.className = 'badge';
+    btn.disabled = false;
+  }
+}
+
+function renderPods(s) {
+  const tb = document.getElementById('pods');
+  tb.innerHTML = '';
+  const cap = document.getElementById('pod-cap');
+  if (!s.pods) {
+    cap.textContent = '';
+    tb.appendChild(el('tr')).appendChild(el('td', '替身不可达'));
+    return;
+  }
+  cap.textContent = `（总数 ${s.pod_total} / 上限 ${s.pod_cap} = 期望+1）`;
+  const r = s.rollout;
+  const activeImage = (r && r.status === 'active') ? r.image : null;
+  for (const p of s.pods) {
+    const tr = document.createElement('tr');
+    tr.appendChild(el('td', p.id, 'mono'));
+    tr.appendChild(el('td', p.image, 'mono'));
+    const ver = activeImage
+      ? (p.image === activeImage ? ['新版', 'badge new'] : ['旧版', 'badge old'])
+      : (p.image === s.image ? ['当前', 'badge new'] : ['残留', 'badge old']);
+    tr.appendChild(el('td')).appendChild(el('span', ver[0], ver[1]));
+    const stateName = {ready: '就绪', starting: '启动中', failed: '探针失败'}[p.state] || p.state;
+    tr.appendChild(el('td')).appendChild(el('span', stateName, 'badge ' + p.state));
+    const ops = document.createElement('td');
+    if (p.state === 'starting' || p.state === 'failed') {
+      const ok = el('button', '上报就绪', 'mini ok');
+      ok.onclick = () => reportProbe(p.id, 'ready');
+      const bad = el('button', '上报失败', 'mini bad');
+      bad.onclick = () => reportProbe(p.id, 'failed');
+      ops.appendChild(ok);
+      ops.appendChild(document.createTextNode(' '));
+      ops.appendChild(bad);
+    } else {
+      ops.appendChild(el('span', '—'));
+    }
+    tr.appendChild(ops);
+    tb.appendChild(tr);
+  }
+  if (!s.pods.length) {
+    const tr = document.createElement('tr');
+    const td = el('td', '（无 Pod）');
+    td.colSpan = 5;
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+}
+
 async function refresh() {
   try {
     const s = await (await fetch('/api/status')).json();
+    lastStatus = s;
     document.getElementById('meta').textContent =
       `Deployment: ${s.namespace}/${s.deployment}`;
     document.getElementById('desired').textContent =
       s.desired_replicas === null ? '?' : s.desired_replicas;
+    document.getElementById('cur-image').textContent = s.image ?? '?';
     document.getElementById('standin-state').textContent = s.standin_reachable
       ? `替身可达 · 混沌模式 ${s.standin_chaos_mode}` : '替身不可达';
     const badge = document.getElementById('chaos-state');
@@ -141,6 +247,8 @@ async function refresh() {
       li.textContent = `已缩减 ${r.amount} 个 · ${r.return_in_seconds.toFixed(0)}s 后归还额度`;
       ul.appendChild(li);
     }
+    renderRollout(s);
+    renderPods(s);
   } catch (e) { /* 下次刷新再试 */ }
   try {
     const rs = await (await fetch('/api/requests')).json();
@@ -150,30 +258,52 @@ async function refresh() {
       const tr = document.createElement('tr');
       const t = r.updated_at ? new Date(r.updated_at * 1000).toLocaleTimeString() : '';
       const rid = String(r.request_id);
-      tr.innerHTML = `<td title="${rid}">${rid.slice(0, 8)}…</td>` +
-        `<td>${r.requested_replicas}</td>` +
-        `<td>${r.baseline_replicas ?? ''}</td>` +
-        `<td>${r.status === 'done' ? r.applied_replicas : '待定'}</td>` +
-        `<td>${r.quota_consumed}</td><td>${r.note}</td><td>${t}</td>`;
+      tr.appendChild(el('td', rid.slice(0, 8) + '…')).title = rid;
+      tr.appendChild(el('td', r.requested_replicas));
+      tr.appendChild(el('td', r.baseline_replicas ?? ''));
+      tr.appendChild(el('td', r.status === 'done' ? r.applied_replicas : '待定'));
+      tr.appendChild(el('td', r.quota_consumed));
+      tr.appendChild(el('td', r.note));
+      tr.appendChild(el('td', t));
       tb.appendChild(tr);
     }
   } catch (e) { /* 忽略 */ }
 }
 
+async function postJSON(url, body) {
+  const res = await fetch(url, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => ({}));
+  return {ok: res.ok, status: res.status, data};
+}
+
+async function startRollout() {
+  const image = document.getElementById('newimage').value.trim();
+  const elOut = document.getElementById('rollout-result');
+  if (!image) { alert('请填写新镜像'); return; }
+  elOut.textContent = '发布中…';
+  const r = await postJSON('/api/rollouts', {image});
+  elOut.textContent = (r.ok ? '发布已受理' : `错误 ${r.status}`) + '：\n' +
+    JSON.stringify(r.data, null, 2);
+  refresh();
+}
+
+async function reportProbe(podId, result) {
+  const elOut = document.getElementById('rollout-result');
+  const r = await postJSON('/api/rollout/probe', {pod_id: podId, result});
+  elOut.textContent = (r.ok ? `探针已上报（${result}）` : `错误 ${r.status}`) + '：\n' +
+    JSON.stringify(r.data, null, 2);
+  refresh();
+}
+
 async function submit(replicas, reqid) {
   const el = document.getElementById('result');
   el.textContent = '提交中…';
-  try {
-    const res = await fetch('/api/recommendations', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({request_id: reqid, replicas: replicas})
-    });
-    const body = await res.json().catch(() => ({}));
-    el.textContent = (res.ok ? '结果' : `错误 ${res.status}`) + '：\n' +
-      JSON.stringify(body, null, 2);
-  } catch (e) {
-    el.textContent = '请求失败：' + e;
-  }
+  const r = await postJSON('/api/recommendations', {request_id: reqid, replicas});
+  el.textContent = (r.ok ? '结果' : `错误 ${r.status}`) + '：\n' +
+    JSON.stringify(r.data, null, 2);
   refresh();
 }
 
@@ -202,10 +332,7 @@ function retrySame() {
 
 async function setChaos() {
   const mode = document.getElementById('chaos').value;
-  await fetch('/api/chaos', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({mode})
-  });
+  await postJSON('/api/chaos', {mode});
   refresh();
 }
 

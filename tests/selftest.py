@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""端到端自测：缩容限流控制器 + 本地 Kubernetes 替身。
+"""端到端自测：缩容限流控制器 + 滚动换镜像 + 本地 Kubernetes 替身。
 
 自行启动两个服务（短限流窗口便于测试），覆盖：
+  限流部分（原有）：
   1. 初始状态与扩容不受限
   2. 缩容扣额度、额度耗尽只缩到允许位置
   3. 同号重试只取原结果（不重复扣额）
@@ -10,6 +11,14 @@
   6. 写入未生效且丢应答 -> 报错后可同号重试重新执行
   7. 并发请求共用额度（总额不超过 N）
   8. 控制器重启后仍按生效时间扣额（含“写入后崩溃”的 pending 收尾）
+  滚动换镜像（新增）：
+  9. 发起发布：先起一个新版 Pod（总数=期望+1），一次只跑一轮
+ 10. 探针失败保留待替换旧 Pod，可补报；补报就绪后继续
+ 11. 全部换成就绪新版且数量=期望才完成，完成后切换当前镜像
+ 12. 等探针期间 HPA 建议按原规则处理；发布按替身实际期望数推进；
+     已移除 Pod 迟报就绪返回 404 且不推进发布
+ 13. 期望数为零：清空 Pod 后直接切换镜像；再扩容直接用新镜像
+ 14. 控制器重启后发布继续推进
 用法: python3 tests/selftest.py
 """
 import json
@@ -30,6 +39,8 @@ STANDIN = f"http://127.0.0.1:{STANDIN_PORT}"
 WINDOW = 6.0      # 测试用短窗口；生产默认 60s
 LIMIT = 2         # N
 INITIAL = 5
+V1 = "demo-app:v1"
+V2 = "demo-app:v2"
 
 PASSES, FAILURES = [], []
 
@@ -80,11 +91,12 @@ def wait_up(url, timeout=25):
     return False
 
 
-def reset_all():
+def reset_all(replicas=INITIAL, image=V1):
     s, _ = http("POST", f"{CONTROLLER}/api/test-reset")
     assert s == 200, "controller test-reset"
     s, _ = http("POST", f"{STANDIN}/chaos/reset",
-                {"namespace": "default", "name": "demo-app", "replicas": INITIAL})
+                {"namespace": "default", "name": "demo-app",
+                 "replicas": replicas, "image": image})
     assert s == 200, "standin reset"
     s, _ = http("POST", f"{STANDIN}/chaos", {"mode": "normal"})
     assert s == 200, "chaos normal"
@@ -101,11 +113,45 @@ def recommend(rid, replicas):
                 {"request_id": rid, "replicas": replicas})
 
 
+def start_rollout(image):
+    return http("POST", f"{CONTROLLER}/api/rollouts", {"image": image})
+
+
+def probe(pod_id, result):
+    return http("POST", f"{CONTROLLER}/api/rollout/probe",
+                {"pod_id": pod_id, "result": result})
+
+
+def wait_pods(total, timeout=10):
+    """等后台调和循环把 Pod 对齐到指定数量。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = status()
+        if st["pod_total"] == total:
+            return st
+        time.sleep(0.15)
+    return status()
+
+
+def pods_of(st, image=None, state=None):
+    pods = st["pods"] or []
+    if image is not None:
+        pods = [p for p in pods if p["image"] == image]
+    if state is not None:
+        pods = [p for p in pods if p["state"] == state]
+    return pods
+
+
+def starting_id(st, image=V2):
+    return pods_of(st, image, "starting")[0]["id"]
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="scaledown-test-")
     standin_env = dict(os.environ,
                        STANDIN_DB=os.path.join(tmp, "standin.json"),
                        INITIAL_REPLICAS=str(INITIAL),
+                       INITIAL_IMAGE=V1,
                        DROP_SLEEP_SECONDS="8")
     controller_env = dict(os.environ,
                           STANDIN_URL=STANDIN,
@@ -114,6 +160,7 @@ def main():
                           SCALEDOWN_LIMIT=str(LIMIT),
                           SCALEDOWN_WINDOW_SECONDS=str(WINDOW),
                           STANDIN_TIMEOUT_SECONDS="1.5",
+                          RECONCILE_INTERVAL_SECONDS="0.2",
                           ENABLE_TEST_RESET="1")
 
     standin = start("standin", "app:app", STANDIN_PORT, standin_env,
@@ -229,7 +276,16 @@ def main():
         th = threading.Thread(target=fire)
         t_req = time.time()
         th.start()
-        time.sleep(0.6)          # 替身已生效写入，控制器还在等超时
+        # 等替身确认写入已生效（而不是固定 sleep，避免环境抖动时误杀过早）；
+        # 替身丢应答会拖延 8s，控制器此时一定还在等超时。
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            s, dep = http("GET", f"{STANDIN}/apis/apps/v1/namespaces/default/deployments/demo-app")
+            if s == 200 and dep["spec"]["replicas"] == 3:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("替身未在 10s 内生效写入")
         assert restart_controller(kill=True), "controller 崩溃重启失败"
         th.join(timeout=5)
         http("POST", f"{STANDIN}/chaos", {"mode": "normal"})
@@ -264,6 +320,142 @@ def main():
         check("副本数超界返回 422", s == 422, f"{s}")
         s, _ = http("POST", f"{CONTROLLER}/api/recommendations", {"replicas": 3})
         check("缺请求号返回 422", s == 422, f"{s}")
+
+        # ================= 滚动换镜像 =================
+
+        print("[13] 发起发布：先起一个新版 Pod（总数=期望+1），一次只跑一轮")
+        reset_all(replicas=3)
+        st = wait_pods(3)
+        check("初始 3 个 Pod 全是就绪 v1",
+              st["pod_total"] == 3 and all(p["image"] == V1 and p["state"] == "ready"
+                                           for p in st["pods"]), str(st["pods"]))
+        s, r = start_rollout(V2)
+        check("发起发布返回 201", s == 201, f"{s} {r}")
+        st = status()
+        check("发布进行中", st["rollout"] and st["rollout"]["status"] == "active",
+              str(st["rollout"]))
+        check("当前镜像仍是 v1（完成才切换）", st["image"] == V1, st["image"])
+        check("Pod 总数 = 期望+1", st["pod_total"] == 4, str(st["pod_total"]))
+        check("3 个旧版 + 1 个启动中新版",
+              len(pods_of(st, V1)) == 3 and len(pods_of(st, V2, "starting")) == 1,
+              str(st["pods"]))
+        s, r = start_rollout("demo-app:v3")
+        check("进行中的发布会拒绝新发布（409）", s == 409, f"{s} {r}")
+
+        print("[14] 探针失败保留待替换旧 Pod，可补报")
+        x = starting_id(st)
+        s, r = probe(x, "failed")
+        check("上报失败返回 200", s == 200, f"{s} {r}")
+        st = status()
+        check("失败的新版 Pod 还在（等待补报）",
+              any(p["id"] == x and p["state"] == "failed" for p in st["pods"]), str(st["pods"]))
+        check("3 个旧 Pod 全部保留", len(pods_of(st, V1)) == 3, str(st["pods"]))
+        check("总数仍 = 期望+1", st["pod_total"] == 4, str(st["pod_total"]))
+        check("发布暂停未推进", st["rollout"]["status"] == "active", str(st["rollout"]))
+        s, r = probe(x, "ready")
+        check("补报就绪返回 200", s == 200, f"{s} {r}")
+        st = status()
+        check("补报后换掉一个旧 Pod（剩 2 旧）", len(pods_of(st, V1)) == 2, str(st["pods"]))
+        check("1 个新版就绪 + 1 个新版启动中",
+              len(pods_of(st, V2, "ready")) == 1 and len(pods_of(st, V2, "starting")) == 1,
+              str(st["pods"]))
+        check("总数仍 = 期望+1", st["pod_total"] == 4, str(st["pod_total"]))
+
+        print("[15] Pod 数=期望且全是就绪新版才算完成")
+        s, r = probe(starting_id(st), "ready")
+        st = status()
+        check("中途（还有旧版）不完成", st["rollout"]["status"] == "active", str(st["rollout"]))
+        check("1 旧 + 2 就绪新版 + 1 启动中",
+              len(pods_of(st, V1)) == 1 and len(pods_of(st, V2, "ready")) == 2
+              and len(pods_of(st, V2, "starting")) == 1, str(st["pods"]))
+        s, r = probe(starting_id(st), "ready")
+        st = status()
+        check("发布完成", st["rollout"]["status"] == "done", str(st["rollout"]))
+        check("当前镜像切到 v2", st["image"] == V2, st["image"])
+        check("Pod 数=期望且全是就绪新版",
+              st["pod_total"] == 3 and all(p["image"] == V2 and p["state"] == "ready"
+                                           for p in st["pods"]), str(st["pods"]))
+        check("发布本身不扣缩容额度", st["quota"]["used"] == 0, str(st["quota"]))
+
+        print("[16] 等探针期间 HPA 缩容：发布按新期望推进，迟报不就绪")
+        reset_all(replicas=4)
+        wait_pods(4)
+        s, r = start_rollout(V2)
+        check("发起发布返回 201", s == 201, f"{s} {r}")
+        st = status()
+        x = starting_id(st)
+        check("4 旧 + 1 启动中（总数=期望+1）",
+              len(pods_of(st, V1)) == 4 and st["pod_total"] == 5, str(st["pods"]))
+        s, r = recommend("t16-down1", 3)
+        check("HPA 缩到 3 生效", s == 200 and r["applied_replicas"] == 3, f"{s} {r}")
+        st = status()
+        check("启动中的新版 Pod 先被裁掉", all(p["id"] != x for p in st["pods"]), str(st["pods"]))
+        check("按新期望重建：3 旧 + 1 启动中，总数=期望+1",
+              len(pods_of(st, V1)) == 3 and len(pods_of(st, V2, "starting")) == 1
+              and st["pod_total"] == 4, str(st["pods"]))
+        s, r = probe(x, "ready")
+        check("已移除 Pod 迟报就绪返回 404", s == 404, f"{s} {r}")
+        st2 = status()
+        check("迟报不推进发布（Pod 与发布状态不变）",
+              [p["id"] for p in st2["pods"]] == [p["id"] for p in st["pods"]]
+              and st2["rollout"]["status"] == "active", str(st2["pods"]))
+        s, r = recommend("t16-down2", 1)
+        check("HPA 建议仍按原规则限流（quota_limited，只缩到 2）",
+              s == 200 and r["applied_replicas"] == 2 and "quota_limited" in r["note"], f"{s} {r}")
+        st = status()
+        check("发布按期望 2 推进：2 旧 + 1 启动中",
+              len(pods_of(st, V1)) == 2 and len(pods_of(st, V2, "starting")) == 1
+              and st["pod_total"] == 3, str(st["pods"]))
+        check("额度累计扣 2 点", st["quota"]["used"] == 2, str(st["quota"]))
+        probe(starting_id(st), "ready")
+        st = status()
+        probe(starting_id(st), "ready")
+        st = status()
+        check("缩容后的发布正常完成", st["rollout"]["status"] == "done", str(st["rollout"]))
+        check("2 个 Pod 全是就绪 v2",
+              st["pod_total"] == 2 and all(p["image"] == V2 for p in st["pods"]), str(st["pods"]))
+
+        print("[17] 期望数为零：清空 Pod 后直接切换镜像")
+        reset_all(replicas=2)
+        wait_pods(2)
+        s, r = start_rollout(V2)
+        check("发起发布返回 201", s == 201, f"{s} {r}")
+        st = status()
+        check("2 旧 + 1 启动中", len(pods_of(st, V1)) == 2 and st["pod_total"] == 3,
+              str(st["pods"]))
+        s, r = recommend("t17-zero", 0)
+        check("HPA 缩到 0 生效", s == 200 and r["applied_replicas"] == 0, f"{s} {r}")
+        st = status()
+        check("Pod 已清空", st["pod_total"] == 0, str(st["pods"]))
+        check("发布完成（零期望直接切镜像）",
+              st["rollout"]["status"] == "done"
+              and st["rollout"]["note"] == "completed_zero_replicas", str(st["rollout"]))
+        check("当前镜像已是 v2", st["image"] == V2, st["image"])
+        s, r = recommend("t17-up", 2)
+        check("重新扩容到 2", s == 200 and r["applied_replicas"] == 2, f"{s} {r}")
+        st = wait_pods(2)
+        check("新扩容的 Pod 直接用新镜像 v2",
+              st["pod_total"] == 2 and all(p["image"] == V2 and p["state"] == "ready"
+                                           for p in st["pods"]), str(st["pods"]))
+
+        print("[18] 控制器重启后发布继续推进")
+        reset_all(replicas=3)
+        wait_pods(3)
+        s, r = start_rollout(V2)
+        check("发起发布返回 201", s == 201, f"{s} {r}")
+        st = status()
+        x = starting_id(st)
+        assert restart_controller(), "controller 重启失败"
+        st = status()
+        check("重启后发布仍在进行", st["rollout"] and st["rollout"]["status"] == "active",
+              str(st["rollout"]))
+        check("重启后启动中的 Pod 还在",
+              any(p["id"] == x and p["state"] == "starting" for p in st["pods"]), str(st["pods"]))
+        s, r = probe(x, "ready")
+        st = status()
+        check("重启后继续推进：2 旧 + 1 就绪新版 + 1 启动中",
+              len(pods_of(st, V1)) == 2 and len(pods_of(st, V2, "ready")) == 1
+              and len(pods_of(st, V2, "starting")) == 1, str(st["pods"]))
 
     finally:
         for p in (controller, standin):
