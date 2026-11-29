@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.db
+*.json.tmp
+controller.db
+standin.json

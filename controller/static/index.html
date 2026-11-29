@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Deployment 缩容限流控制器</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #0f1420; color: #dbe4f0; }
+  header { padding: 16px 24px; background: #161d2e; border-bottom: 1px solid #26304a;
+           display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .meta { color: #8fa3c8; font-size: 13px; }
+  main { padding: 20px 24px; max-width: 1100px; margin: 0 auto; display: grid; gap: 16px; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 800px) { .cards { grid-template-columns: 1fr; } }
+  .card { background: #161d2e; border: 1px solid #26304a; border-radius: 10px; padding: 16px 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: #9db4dd; font-weight: 600; }
+  .big { font-size: 44px; font-weight: 700; line-height: 1.1; }
+  .dim { color: #5c6c8c; font-size: 20px; }
+  .sub { color: #8fa3c8; font-size: 13px; margin-top: 6px; }
+  .bar { height: 8px; background: #232c44; border-radius: 4px; margin-top: 10px; overflow: hidden; }
+  .bar > div { height: 100%; background: #e0a23c; width: 0; transition: width .3s; }
+  ul { margin: 10px 0 0; padding-left: 18px; font-size: 13px; color: #b9c7e2; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  label { font-size: 13px; color: #9db4dd; display: flex; align-items: center; gap: 6px; }
+  input, select { background: #0f1420; border: 1px solid #33405f; color: #dbe4f0;
+                  border-radius: 6px; padding: 7px 9px; font-size: 14px; }
+  input[type=number] { width: 90px; }
+  button { background: #2b3a5f; border: 1px solid #3d5080; color: #dbe4f0; border-radius: 6px;
+           padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button:hover { background: #35487a; }
+  button.primary { background: #2f6fed; border-color: #2f6fed; color: #fff; }
+  button.primary:hover { background: #4a83f1; }
+  pre { background: #0b101c; border: 1px solid #26304a; border-radius: 8px; padding: 12px;
+        font-size: 12.5px; overflow: auto; max-height: 260px; margin: 6px 0 0; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #232c44; }
+  th { color: #8fa3c8; font-weight: 600; }
+  .hint { color: #6f7f9f; font-size: 12.5px; margin: 4px 0 0; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px;
+           background: #23304e; color: #9db4dd; }
+  .badge.warn { background: #4d3a17; color: #e8b95d; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Deployment 缩容限流控制器</h1>
+  <span class="meta" id="meta">加载中…</span>
+</header>
+<main>
+  <div class="cards">
+    <section class="card">
+      <h2>集群实际保存的期望副本数</h2>
+      <div class="big" id="desired">–</div>
+      <div class="sub" id="standin-state"></div>
+    </section>
+    <section class="card">
+      <h2>剩余缩容额度（任意 <span id="win">?</span>s 内最多缩 <span id="lim">?</span> 个副本）</h2>
+      <div class="big"><span id="qavail">–</span><span class="dim"> / </span><span id="qlim">–</span></div>
+      <div class="bar"><div id="qbar"></div></div>
+      <ul id="reductions"></ul>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>提交 HPA 建议（目标副本数 + 请求号）</h2>
+    <div class="row">
+      <label>建议副本数 <input id="replicas" type="number" min="0" max="100" value="3"></label>
+      <label>请求号 <input id="reqid" type="text" size="38"></label>
+      <button onclick="newReqId()">换一个新请求号</button>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="submitRec()">提交建议</button>
+      <button onclick="quick(1)">扩容 +1</button>
+      <button onclick="quick(-1)">缩容 −1</button>
+      <button onclick="retrySame()">同号重试</button>
+    </div>
+    <p class="hint">同号重试：用同一个请求号再次提交，只会拿到首次的结果，不会重复扣额度。缩容被额度拦住时只会缩到允许的位置。</p>
+    <pre id="result">（提交后在此显示结果）</pre>
+  </section>
+
+  <section class="card">
+    <h2>替身混沌模式（模拟丢应答）</h2>
+    <div class="row">
+      <select id="chaos">
+        <option value="normal">normal — 正常应答</option>
+        <option value="drop_after_write">drop_after_write — 写入生效后丢掉应答</option>
+        <option value="drop_before_write">drop_before_write — 写入未生效且丢掉应答</option>
+      </select>
+      <button onclick="setChaos()">应用模式</button>
+      <span class="badge" id="chaos-state">当前: ?</span>
+    </div>
+    <p class="hint">丢应答时控制器客户端会超时，随后回读替身确认真实状态再记账；此时可点“同号重试”验证幂等。</p>
+  </section>
+
+  <section class="card">
+    <h2>最近请求</h2>
+    <table>
+      <thead><tr><th>请求号</th><th>建议</th><th>基线</th><th>生效</th><th>扣额</th><th>说明</th><th>更新时间</th></tr></thead>
+      <tbody id="reqs"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+let lastReq = null;
+
+function uuid() {
+  return (crypto.randomUUID) ? crypto.randomUUID()
+    : 'req-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+}
+function newReqId() { document.getElementById('reqid').value = uuid(); }
+
+async function refresh() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    document.getElementById('meta').textContent =
+      `Deployment: ${s.namespace}/${s.deployment}`;
+    document.getElementById('desired').textContent =
+      s.desired_replicas === null ? '?' : s.desired_replicas;
+    document.getElementById('standin-state').textContent = s.standin_reachable
+      ? `替身可达 · 混沌模式 ${s.standin_chaos_mode}` : '替身不可达';
+    const badge = document.getElementById('chaos-state');
+    badge.textContent = '当前: ' + (s.standin_chaos_mode ?? '?');
+    badge.className = 'badge' + (s.standin_chaos_mode && s.standin_chaos_mode !== 'normal' ? ' warn' : '');
+    document.getElementById('win').textContent = s.quota.window_seconds;
+    document.getElementById('lim').textContent = s.quota.limit;
+    document.getElementById('qavail').textContent = s.quota.available;
+    document.getElementById('qlim').textContent = s.quota.limit;
+    document.getElementById('qbar').style.width =
+      (s.quota.limit ? (100 * s.quota.used / s.quota.limit) : 0) + '%';
+    const ul = document.getElementById('reductions');
+    ul.innerHTML = '';
+    if (!s.active_reductions.length) {
+      ul.innerHTML = '<li style="color:#5c6c8c">无进行中的缩减，额度充足</li>';
+    }
+    for (const r of s.active_reductions) {
+      const li = document.createElement('li');
+      li.textContent = `已缩减 ${r.amount} 个 · ${r.return_in_seconds.toFixed(0)}s 后归还额度`;
+      ul.appendChild(li);
+    }
+  } catch (e) { /* 下次刷新再试 */ }
+  try {
+    const rs = await (await fetch('/api/requests')).json();
+    const tb = document.getElementById('reqs');
+    tb.innerHTML = '';
+    for (const r of rs.requests) {
+      const tr = document.createElement('tr');
+      const t = r.updated_at ? new Date(r.updated_at * 1000).toLocaleTimeString() : '';
+      const rid = String(r.request_id);
+      tr.innerHTML = `<td title="${rid}">${rid.slice(0, 8)}…</td>` +
+        `<td>${r.requested_replicas}</td>` +
+        `<td>${r.baseline_replicas ?? ''}</td>` +
+        `<td>${r.status === 'done' ? r.applied_replicas : '待定'}</td>` +
+        `<td>${r.quota_consumed}</td><td>${r.note}</td><td>${t}</td>`;
+      tb.appendChild(tr);
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
+async function submit(replicas, reqid) {
+  const el = document.getElementById('result');
+  el.textContent = '提交中…';
+  try {
+    const res = await fetch('/api/recommendations', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({request_id: reqid, replicas: replicas})
+    });
+    const body = await res.json().catch(() => ({}));
+    el.textContent = (res.ok ? '结果' : `错误 ${res.status}`) + '：\n' +
+      JSON.stringify(body, null, 2);
+  } catch (e) {
+    el.textContent = '请求失败：' + e;
+  }
+  refresh();
+}
+
+function submitRec() {
+  const replicas = parseInt(document.getElementById('replicas').value, 10);
+  const reqid = document.getElementById('reqid').value.trim();
+  if (!reqid) { alert('请填写请求号'); return; }
+  lastReq = {replicas, reqid};
+  submit(replicas, reqid);
+}
+
+async function quick(delta) {
+  const s = await (await fetch('/api/status')).json();
+  if (s.desired_replicas === null) { alert('替身不可达'); return; }
+  const replicas = Math.max(0, s.desired_replicas + delta);
+  document.getElementById('replicas').value = replicas;
+  newReqId();
+  lastReq = {replicas, reqid: document.getElementById('reqid').value};
+  submit(replicas, lastReq.reqid);
+}
+
+function retrySame() {
+  if (!lastReq) { alert('还没有提交过请求'); return; }
+  submit(lastReq.replicas, lastReq.reqid);
+}
+
+async function setChaos() {
+  const mode = document.getElementById('chaos').value;
+  await fetch('/api/chaos', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode})
+  });
+  refresh();
+}
+
+newReqId();
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
